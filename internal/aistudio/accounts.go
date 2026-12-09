@@ -5356,11 +5356,51 @@ func AcquireAccountRuntimeLease(accountID string) (*AccountRuntimeLease, error) 
 	return &AccountRuntimeLease{lock: lock}, nil
 }
 
-// userCacheRoot 返回当前用户的缓存目录，目录环境变量缺失时按系统账户主目录推导同一位置
+// userCacheRoot 返回当前用户可写的缓存根目录：系统缓存目录被拒绝时退到可执行文件旁与临时目录
+// 受限令牌、AppContainer 与沙箱会让缓存目录返回 Access is denied，此时缓存、模型目录与 WAA 租约写入可执行文件旁
 func userCacheRoot() (string, error) {
+	candidates := make([]string, 0, 4)
 	if directory, err := os.UserCacheDir(); err == nil {
-		return directory, nil
+		candidates = append(candidates, directory)
 	}
+	if directory, err := userHomeCacheRoot(); err == nil {
+		candidates = append(candidates, directory)
+	}
+	if executable, err := os.Executable(); err == nil {
+		candidates = append(candidates, filepath.Join(filepath.Dir(executable), "LocalAppData"))
+	}
+	if directory := os.TempDir(); directory != "" {
+		candidates = append(candidates, directory)
+	}
+	failures := make([]string, 0, len(candidates))
+	for _, root := range candidates {
+		if writableCacheRoot(root) {
+			return root, nil
+		}
+		failures = append(failures, root)
+	}
+	return "", fmt.Errorf("缓存目录不可写: %s", strings.Join(failures, ", "))
+}
+
+// writableCacheRoot 确认缓存根目录下能创建并写入 AIStudio2API 数据目录
+func writableCacheRoot(root string) bool {
+	directory := filepath.Join(root, "AIStudio2API")
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return false
+	}
+	probe := filepath.Join(directory, "writable.probe")
+	file, err := os.OpenFile(probe, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return false
+	}
+	if err := file.Close(); err != nil {
+		return false
+	}
+	return os.Remove(probe) == nil
+}
+
+// userHomeCacheRoot 按系统账户主目录推导缓存目录，缓存目录环境变量缺失时仍有可用位置
+func userHomeCacheRoot() (string, error) {
 	current, err := user.Current()
 	if err != nil {
 		return "", err
